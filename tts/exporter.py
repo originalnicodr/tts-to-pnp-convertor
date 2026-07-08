@@ -1,0 +1,799 @@
+import math
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+
+PAGE_SIZES_MM = {
+    "A3": (297.0, 420.0),
+    "A4": (210.0, 297.0),
+    "A5": (148.0, 210.0),
+    "LETTER": (215.9, 279.4),
+    "LEGAL": (215.9, 355.6),
+    "TABLOID": (279.4, 431.8),
+}
+
+
+CARD_PRESETS = {
+    "Poker":     (63.5,  88.9),
+    "Bridge":    (57.15, 88.9),
+    "Tarot":     (70.0,  120.0),
+    "Euro":      (59.0,  92.0),
+    "Euro Mini": (44.0,  68.0),
+    "Square":    (70.0,  70.0),
+    "Jumbo":     (89.0,  114.0),
+}
+
+
+def detect_card_aspect_ratio(game):
+
+    for deck in game.decks:
+
+        for sheet in deck.sheets:
+
+            if not (sheet.face and sheet.face.local_path and sheet.num_width and sheet.num_height):
+                continue
+
+            try:
+                with Image.open(sheet.face.local_path) as img:
+                    return img.width / sheet.num_width, img.height / sheet.num_height
+            except Exception:
+                continue
+
+    return None, None
+
+
+def suggest_card_preset(card_w, card_h):
+
+    if not card_w or not card_h:
+        return "Poker"
+
+    actual_ratio = card_w / card_h
+
+    return min(
+        CARD_PRESETS,
+        key=lambda k: abs(CARD_PRESETS[k][0] / CARD_PRESETS[k][1] - actual_ratio),
+    )
+
+
+@dataclass
+class PdfExportOptions:
+    page_size: str = "A4"
+    dpi: int = 300
+    margin_mm: float = 5.0
+    gutter_mm: float = 0.0
+    card_width_mm: float = 63.0
+    card_height_mm: float = 88.0
+    mirror_backs: bool = True
+    interleave_for_cutting: bool = False
+    tile_large_images: bool = False
+    tile_overlap_mm: float = 5.0
+    card_fit_mode: str = "width"
+
+
+def export_cards(game, output_dir: Path, options: PdfExportOptions):
+
+    cards_front = []
+    cards_back = []
+    cache = ImageCache()
+    missing = []
+
+    for deck in game.decks:
+
+        sheets = {sheet.deck_key: sheet for sheet in deck.sheets}
+
+        for card in deck.cards:
+
+            sheet = sheets.get(card.deck_key)
+
+            if sheet is None or sheet.face is None or sheet.face.local_path is None:
+                missing.append(f"front:{deck.name}:{card.card_id}")
+                continue
+
+            front_image = crop_sheet_card(
+                cache=cache,
+                path=sheet.face.local_path,
+                num_width=sheet.num_width,
+                num_height=sheet.num_height,
+                column=card.column,
+                row=card.row,
+                sideways=deck.sideways,
+            )
+
+            if front_image is None:
+                missing.append(f"front:{deck.name}:{card.card_id}")
+                continue
+
+            cards_front.append(front_image)
+
+            back_image = load_card_back(cache, deck, sheet, card)
+
+            if back_image is None:
+                missing.append(f"back:{deck.name}:{card.card_id}")
+                continue
+
+            cards_back.append(back_image)
+
+    outputs = []
+
+    if not cards_front:
+        return outputs, missing
+
+    if options.interleave_for_cutting:
+        interleaved_path = output_dir / "cards-interleaved.pdf"
+        render_interleaved_card_pdf(cards_front, cards_back, interleaved_path, options)
+        outputs.append(interleaved_path)
+    else:
+        fronts_path = output_dir / "cards-fronts.pdf"
+        render_card_pdf(cards_front, fronts_path, options, mirror_rows=False)
+        outputs.append(fronts_path)
+
+        if cards_back:
+            backs_path = output_dir / "cards-backs.pdf"
+            render_card_pdf(cards_back, backs_path, options, mirror_rows=options.mirror_backs)
+            outputs.append(backs_path)
+
+    return outputs, missing
+
+
+def export_standalone_images(items, output_path: Path, options: PdfExportOptions):
+
+    cache = ImageCache()
+    pages = []
+    page_width_px, page_height_px = page_size_px(options)
+    margin_px = mm_to_px(options.margin_mm, options.dpi)
+    max_width = page_width_px - margin_px * 2
+    max_height = page_height_px - margin_px * 2
+    missing = []
+
+    for name, asset in items:
+
+        if asset is None or asset.local_path is None:
+            missing.append(name)
+            continue
+
+        try:
+            image = cache.load(asset.local_path)
+        except Exception:
+            missing.append(name)
+            continue
+
+        if options.tile_large_images and (
+            image.width > max_width or image.height > max_height
+        ):
+            pages.extend(tile_image_to_pages(image, options))
+        else:
+            prepared = fit_image_to_page(image, max_width, max_height)
+            page = Image.new("RGB", (page_width_px, page_height_px), "white")
+            x = (page_width_px - prepared.width) // 2
+            y = (page_height_px - prepared.height) // 2
+            page.paste(prepared, (x, y), prepared if prepared.mode == "RGBA" else None)
+            pages.append(page)
+
+    if pages:
+        save_pdf(pages, output_path, options.dpi)
+
+    return ([output_path] if pages else []), missing
+
+
+def export_manuals(game, output_dir: Path):
+
+    outputs = []
+    missing = []
+
+    for index, manual in enumerate(game.manuals, start=1):
+
+        if manual.pdf is None or manual.pdf.local_path is None:
+            missing.append(manual.name or f"Manual {index}")
+            continue
+
+        suffix = manual.pdf.local_path.suffix.lower() or ".pdf"
+        dest = output_dir / f"{slugify(manual.name or f'manual-{index}')}{suffix}"
+        shutil.copy2(manual.pdf.local_path, dest)
+        outputs.append(dest)
+
+    return outputs, missing
+
+
+def export_packed_images(items, output_path: Path, options, default_item_max_mm: float = 100.0):
+
+    page_w, page_h = page_size_px(options)
+    margin = mm_to_px(options.margin_mm, options.dpi)
+    gutter = mm_to_px(options.gutter_mm, options.dpi)
+    avail_w = page_w - 2 * margin
+    avail_h = page_h - 2 * margin
+    default_max_px = mm_to_px(default_item_max_mm, options.dpi)
+
+    cache = ImageCache()
+    missing = []
+    prepared = []
+
+    for item in items:
+
+        name = item[0]
+        asset = item[1]
+        w_mm = item[2] if len(item) > 2 else None
+        h_mm = item[3] if len(item) > 3 else None
+
+        if asset is None or asset.local_path is None:
+            missing.append(name)
+            continue
+
+        try:
+            img = cache.load(asset.local_path).convert("RGB")
+        except Exception:
+            missing.append(name)
+            continue
+
+        if w_mm is not None and h_mm is not None:
+            target_w = max(1, mm_to_px(w_mm, options.dpi))
+            target_h = max(1, mm_to_px(h_mm, options.dpi))
+        else:
+            target_w = default_max_px
+            target_h = default_max_px
+
+        scaled = ImageOps.contain(img, (target_w, target_h), Image.Resampling.LANCZOS)
+        prepared.append(scaled)
+
+    pages = []
+    page = Image.new("RGB", (page_w, page_h), "white")
+    x, y = margin, margin
+    row_h = 0
+    has_content = False
+
+    for img in prepared:
+
+        iw, ih = img.size
+
+        if iw > avail_w:
+            if has_content:
+                pages.append(page)
+            page = Image.new("RGB", (page_w, page_h), "white")
+            fit = ImageOps.contain(img, (avail_w, avail_h), Image.Resampling.LANCZOS)
+            page.paste(fit, (margin, margin))
+            pages.append(page)
+            page = Image.new("RGB", (page_w, page_h), "white")
+            x, y, row_h, has_content = margin, margin, 0, False
+            continue
+
+        if x + iw > page_w - margin and x > margin:
+            x = margin
+            y += row_h + gutter
+            row_h = 0
+
+        if y + ih > page_h - margin:
+            if has_content:
+                pages.append(page)
+            page = Image.new("RGB", (page_w, page_h), "white")
+            x, y, row_h, has_content = margin, margin, 0, False
+
+        page.paste(img, (x, y))
+        x += iw + gutter
+        row_h = max(row_h, ih)
+        has_content = True
+
+    if has_content:
+        pages.append(page)
+
+    if pages:
+        save_pdf(pages, output_path, options.dpi)
+
+    return ([output_path] if pages else []), missing
+
+
+def compute_obj_bounds(obj_path: Path, scale_factor: float):
+
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    found = False
+
+    with open(obj_path, "r", encoding="utf8", errors="ignore") as handle:
+
+        for raw_line in handle:
+
+            if not raw_line.startswith("v "):
+                continue
+
+            parts = raw_line.split()
+
+            if len(parts) < 4:
+                continue
+
+            x = float(parts[1]) * scale_factor
+            y = float(parts[2]) * scale_factor
+            z = float(parts[3]) * scale_factor
+            min_x = min(min_x, x); max_x = max(max_x, x)
+            min_y = min(min_y, y); max_y = max(max_y, y)
+            min_z = min(min_z, z); max_z = max(max_z, z)
+            found = True
+
+    if not found:
+        return None
+
+    return (max_x - min_x, max_y - min_y, max_z - min_z)
+
+
+def export_model_textures_pdf(models, output_dir: Path, options, scale_factor: float = 0.0):
+
+    items = []
+
+    for model in models:
+
+        if model.texture is None or model.texture.local_path is None:
+            continue
+
+        mesh_available = model.mesh is not None and model.mesh.local_path is not None
+        w_mm, h_mm = None, None
+
+        if scale_factor > 0 and mesh_available:
+
+            bounds = compute_obj_bounds(model.mesh.local_path, scale_factor)
+
+            if bounds:
+                dims = sorted(bounds, reverse=True)
+                w_mm, h_mm = dims[0], dims[1]
+
+        label = model.name or "model"
+
+        # For models with no exportable mesh, repeat the texture so the user
+        # can print and cut out 2-D tokens instead.
+        repeat = model.count if not mesh_available else 1
+
+        for copy_index in range(repeat):
+            suffix = f" ({copy_index + 1}/{repeat})" if repeat > 1 else ""
+            items.append((label + suffix, model.texture, w_mm, h_mm))
+
+    if not items:
+        return [], []
+
+    return export_packed_images(items, output_dir / "model-textures.pdf", options)
+
+
+def export_models_to_stl(game, output_dir: Path, scale_factor: float):
+
+    model_dir = output_dir / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    outputs = []
+    missing = []
+
+    # Pre-compute unique slugified base names so that models with the same
+    # display name (e.g. the generic "Model") don't overwrite each other.
+    base_names = [
+        slugify(m.name or f"model-{i}") for i, m in enumerate(game.models, 1)
+    ]
+    name_counts: dict[str, int] = {}
+    for n in base_names:
+        name_counts[n] = name_counts.get(n, 0) + 1
+
+    occurrence: dict[str, int] = {}
+    unique_bases: list[str] = []
+    for n in base_names:
+        if name_counts[n] > 1:
+            occurrence[n] = occurrence.get(n, 0) + 1
+            unique_bases.append(f"{n}-{occurrence[n]}")
+        else:
+            unique_bases.append(n)
+
+    for model, base_name in zip(game.models, unique_bases):
+
+        model_name = f"{base_name}-x{model.count}" if model.count > 1 else base_name
+
+        if model.mesh is None or model.mesh.local_path is None:
+            missing.append(model.name or base_name)
+        else:
+            stl_path = model_dir / f"{model_name}.stl"
+            convert_obj_to_stl(model.mesh.local_path, stl_path, scale_factor)
+            outputs.append(stl_path)
+
+        if model.texture is not None and model.texture.local_path is not None:
+            texture_path = model_dir / f"{model_name}{model.texture.local_path.suffix.lower()}"
+            shutil.copy2(model.texture.local_path, texture_path)
+            outputs.append(texture_path)
+
+    return outputs, missing
+
+
+def crop_sheet_card(cache, path, num_width, num_height, column, row, sideways):
+
+    if path is None or num_width is None or num_height is None:
+        return None
+
+    if column is None or row is None:
+        return None
+
+    image = cache.load(path)
+    cell_width = image.width / num_width
+    cell_height = image.height / num_height
+    left = round(column * cell_width)
+    top = round(row * cell_height)
+    right = round((column + 1) * cell_width)
+    bottom = round((row + 1) * cell_height)
+    cropped = image.crop((left, top, right, bottom))
+
+    if sideways:
+        cropped = cropped.rotate(90, expand=True)
+
+    return cropped
+
+
+def load_card_back(cache, deck, sheet, card):
+
+    if sheet.back is None or sheet.back.local_path is None:
+        return None
+
+    if sheet.unique_back:
+        return crop_sheet_card(
+            cache=cache,
+            path=sheet.back.local_path,
+            num_width=sheet.num_width,
+            num_height=sheet.num_height,
+            column=card.column,
+            row=card.row,
+            sideways=deck.sideways,
+        )
+
+    back = cache.load(sheet.back.local_path).copy()
+
+    if deck.sideways:
+        back = back.rotate(90, expand=True)
+
+    return back
+
+
+def render_card_pdf(images, output_path: Path, options: PdfExportOptions, mirror_rows: bool):
+
+    page_width_px, page_height_px = page_size_px(options)
+    pages = build_card_pages(images, options, mirror_rows=mirror_rows)
+    save_pdf(pages, output_path, options.dpi)
+
+
+def render_interleaved_card_pdf(
+    fronts: list,
+    backs: list,
+    output_path: Path,
+    options: PdfExportOptions,
+):
+
+    page_width_px, page_height_px = page_size_px(options)
+    margin_px = mm_to_px(options.margin_mm, options.dpi)
+    gutter_px = mm_to_px(options.gutter_mm, options.dpi)
+    card_width_px = mm_to_px(options.card_width_mm, options.dpi)
+    card_height_px = mm_to_px(options.card_height_mm, options.dpi)
+    available_width = page_width_px - margin_px * 2
+    available_height = page_height_px - margin_px * 2
+    columns = max(1, (available_width + gutter_px) // (card_width_px + gutter_px))
+    rows = max(1, (available_height + gutter_px) // (card_height_px + gutter_px))
+    per_page = columns * rows
+
+    pages = []
+
+    for start in range(0, len(fronts), per_page):
+        front_chunk = fronts[start : start + per_page]
+        back_chunk = backs[start : start + per_page]
+        pages.append(
+            render_card_page(front_chunk, page_width_px, page_height_px, margin_px, gutter_px,
+                             card_width_px, card_height_px, columns, rows,
+                             mirror=False, fit_mode=options.card_fit_mode)
+        )
+        pages.append(
+            render_card_page(back_chunk, page_width_px, page_height_px, margin_px, gutter_px,
+                             card_width_px, card_height_px, columns, rows,
+                             mirror=options.mirror_backs, fit_mode=options.card_fit_mode)
+        )
+
+    save_pdf(pages, output_path, options.dpi)
+
+
+def build_card_pages(images, options: PdfExportOptions, mirror_rows: bool):
+
+    page_width_px, page_height_px = page_size_px(options)
+    margin_px = mm_to_px(options.margin_mm, options.dpi)
+    gutter_px = mm_to_px(options.gutter_mm, options.dpi)
+    card_width_px = mm_to_px(options.card_width_mm, options.dpi)
+    card_height_px = mm_to_px(options.card_height_mm, options.dpi)
+    available_width = page_width_px - margin_px * 2
+    available_height = page_height_px - margin_px * 2
+    columns = max(1, (available_width + gutter_px) // (card_width_px + gutter_px))
+    rows = max(1, (available_height + gutter_px) // (card_height_px + gutter_px))
+    per_page = columns * rows
+
+    pages = []
+
+    for start in range(0, len(images), per_page):
+        chunk = images[start : start + per_page]
+        pages.append(
+            render_card_page(chunk, page_width_px, page_height_px, margin_px, gutter_px,
+                             card_width_px, card_height_px, columns, rows,
+                             mirror=mirror_rows, fit_mode=options.card_fit_mode)
+        )
+
+    return pages
+
+
+def _fit_card_image(image, card_w, card_h, mode):
+
+    img = image.convert("RGB")
+    iw, ih = img.size
+
+    if mode == "stretch":
+        return img.resize((card_w, card_h), Image.Resampling.LANCZOS)
+
+    if mode == "height":
+        new_w = max(1, round(card_h * iw / ih))
+        resized = img.resize((new_w, card_h), Image.Resampling.LANCZOS)
+    else:  # "width"
+        new_h = max(1, round(card_w * ih / iw))
+        resized = img.resize((card_w, new_h), Image.Resampling.LANCZOS)
+
+    rw, rh = resized.size
+
+    if rw > card_w:
+        x_off = (rw - card_w) // 2
+        resized = resized.crop((x_off, 0, x_off + card_w, rh))
+        rw = card_w
+
+    if rh > card_h:
+        y_off = (rh - card_h) // 2
+        resized = resized.crop((0, y_off, rw, y_off + card_h))
+        rh = card_h
+
+    canvas = Image.new("RGB", (card_w, card_h), "white")
+    canvas.paste(resized, ((card_w - rw) // 2, (card_h - rh) // 2))
+    return canvas
+
+
+def render_card_page(images, page_w, page_h, margin, gutter, card_w, card_h, columns, rows, mirror, fit_mode="width"):
+
+    page = Image.new("RGB", (page_w, page_h), "white")
+
+    # Center the card grid on the page so front and back pages align when overlaid.
+    grid_w = columns * card_w + max(0, columns - 1) * gutter
+    grid_h = rows * card_h + max(0, rows - 1) * gutter
+    x_start = (page_w - grid_w) // 2
+    y_start = (page_h - grid_h) // 2
+
+    for index, image in enumerate(images):
+
+        row_index = index // columns
+        col_index = index % columns
+
+        if mirror:
+            col_index = columns - 1 - col_index
+
+        x = x_start + col_index * (card_w + gutter)
+        y = y_start + row_index * (card_h + gutter)
+        prepared = _fit_card_image(image, card_w, card_h, fit_mode)
+        page.paste(prepared, (x, y))
+
+    return page
+
+
+def tile_image_to_pages(image: Image.Image, options: PdfExportOptions):
+
+    page_width_px, page_height_px = page_size_px(options)
+    margin_px = mm_to_px(options.margin_mm, options.dpi)
+    overlap_px = mm_to_px(options.tile_overlap_mm, options.dpi)
+    cell_w = page_width_px - margin_px * 2
+    cell_h = page_height_px - margin_px * 2
+
+    img = image.convert("RGB")
+
+    # Choose the orientation that requires fewer tiles.
+    def tile_count(w, h):
+        sx = max(1, cell_w - overlap_px)
+        sy = max(1, cell_h - overlap_px)
+        return math.ceil(w / sx) * math.ceil(h / sy)
+
+    rotated = img.rotate(90, expand=True)
+    if tile_count(rotated.width, rotated.height) < tile_count(img.width, img.height):
+        img = rotated
+
+    img_w, img_h = img.size
+
+    step_x = max(1, cell_w - overlap_px)
+    step_y = max(1, cell_h - overlap_px)
+
+    tiles_x = math.ceil(img_w / step_x)
+    tiles_y = math.ceil(img_h / step_y)
+    total = tiles_x * tiles_y
+
+    pages = []
+
+    for ty in range(tiles_y):
+        for tx in range(tiles_x):
+
+            src_x = tx * step_x
+            src_y = ty * step_y
+            src_x2 = min(src_x + cell_w, img_w)
+            src_y2 = min(src_y + cell_h, img_h)
+
+            tile = img.crop((src_x, src_y, src_x2, src_y2))
+            page = Image.new("RGB", (page_width_px, page_height_px), "white")
+            page.paste(tile, (margin_px, margin_px))
+
+            tile_label = f"{chr(ord('A') + ty)}{tx + 1}/{chr(ord('A') + tiles_y - 1)}{tiles_x}"
+            _draw_tile_label(page, tile_label, margin_px)
+
+            pages.append(page)
+
+    return pages
+
+
+def _draw_tile_label(page: Image.Image, label: str, margin_px: int):
+
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(page)
+    text_margin = max(2, margin_px // 4)
+    draw.text((text_margin, text_margin), label, fill=(180, 180, 180))
+
+
+def fit_image_to_page(image, max_width, max_height):
+
+    candidate = image.convert("RGBA")
+    rotated = candidate.rotate(90, expand=True)
+
+    normal_fit = ImageOps.contain(candidate, (max_width, max_height), Image.Resampling.LANCZOS)
+    rotated_fit = ImageOps.contain(rotated, (max_width, max_height), Image.Resampling.LANCZOS)
+
+    normal_area = normal_fit.width * normal_fit.height
+    rotated_area = rotated_fit.width * rotated_fit.height
+
+    if rotated_area > normal_area:
+        return rotated_fit
+
+    return normal_fit
+
+
+def save_pdf(pages, output_path: Path, dpi: int):
+
+    if not pages:
+        return
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    head = pages[0].convert("RGB")
+    tail = [page.convert("RGB") for page in pages[1:]]
+    head.save(output_path, save_all=True, append_images=tail, resolution=dpi)
+
+
+def mm_to_px(value_mm: float, dpi: int):
+
+    return max(1, round(value_mm / 25.4 * dpi))
+
+
+def page_size_px(options: PdfExportOptions):
+
+    width_mm, height_mm = PAGE_SIZES_MM[options.page_size.upper()]
+    return mm_to_px(width_mm, options.dpi), mm_to_px(height_mm, options.dpi)
+
+
+def slugify(value: str):
+
+    cleaned = [ch.lower() if ch.isalnum() else "-" for ch in value.strip()]
+    slug = "".join(cleaned).strip("-")
+
+    while "--" in slug:
+        slug = slug.replace("--", "-")
+
+    return slug or "export"
+
+
+class ImageCache:
+
+    def __init__(self):
+
+        self._cache = {}
+
+    def load(self, path: Path):
+
+        if path not in self._cache:
+            with Image.open(path) as image:
+                self._cache[path] = image.copy()
+
+        return self._cache[path]
+
+
+def convert_obj_to_stl(obj_path: Path, stl_path: Path, scale_factor: float):
+
+    vertices = []
+    triangles = []
+
+    with open(obj_path, "r", encoding="utf8", errors="ignore") as handle:
+
+        for raw_line in handle:
+
+            line = raw_line.strip()
+
+            if not line or line.startswith("#"):
+                continue
+
+            if line.startswith("v "):
+                _, x, y, z, *rest = line.split()
+                vertices.append(
+                    (
+                        float(x) * scale_factor,
+                        float(y) * scale_factor,
+                        float(z) * scale_factor,
+                    )
+                )
+                continue
+
+            if not line.startswith("f "):
+                continue
+
+            refs = []
+
+            for part in line.split()[1:]:
+                vertex_ref = part.split("/")[0]
+
+                if not vertex_ref:
+                    continue
+
+                index = int(vertex_ref)
+
+                if index < 0:
+                    index = len(vertices) + index + 1
+
+                refs.append(index - 1)
+
+            if len(refs) < 3:
+                continue
+
+            for offset in range(1, len(refs) - 1):
+                triangles.append((refs[0], refs[offset], refs[offset + 1]))
+
+    if not triangles:
+        raise ValueError(f"No faces found in {obj_path}")
+
+    stl_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(stl_path, "w", encoding="utf8") as handle:
+
+        handle.write(f"solid {stl_path.stem}\n")
+
+        for first, second, third in triangles:
+
+            normal = face_normal(vertices[first], vertices[second], vertices[third])
+            handle.write(
+                f"  facet normal {format_float(normal[0])} {format_float(normal[1])} {format_float(normal[2])}\n"
+            )
+            handle.write("    outer loop\n")
+
+            for vertex_index in (first, second, third):
+                x, y, z = vertices[vertex_index]
+                handle.write(
+                    f"      vertex {format_float(x)} {format_float(y)} {format_float(z)}\n"
+                )
+
+            handle.write("    endloop\n")
+            handle.write("  endfacet\n")
+
+        handle.write(f"endsolid {stl_path.stem}\n")
+
+
+def face_normal(a, b, c):
+
+    ux = b[0] - a[0]
+    uy = b[1] - a[1]
+    uz = b[2] - a[2]
+    vx = c[0] - a[0]
+    vy = c[1] - a[1]
+    vz = c[2] - a[2]
+
+    nx = uy * vz - uz * vy
+    ny = uz * vx - ux * vz
+    nz = ux * vy - uy * vx
+    length = math.sqrt(nx * nx + ny * ny + nz * nz)
+
+    if length == 0:
+        return (0.0, 0.0, 0.0)
+
+    return (nx / length, ny / length, nz / length)
+
+
+def format_float(value: float):
+
+    return f"{value:.6g}"
