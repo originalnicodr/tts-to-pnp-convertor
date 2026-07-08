@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 
 from tts.assets import AssetResolver
@@ -519,13 +520,44 @@ def export_game(game, install, output_dir: Path):
 
 def main():
 
+    parser = argparse.ArgumentParser(
+        prog="tts-to-pnp",
+        description="Convert a Tabletop Simulator workshop mod to print-and-play files.",
+    )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        metavar="WORKSHOP_JSON_FILE",
+        help=(
+            "Path to a TTS workshop JSON file. "
+            "When omitted the local workshop items browser is shown."
+        ),
+    )
+    parser.add_argument(
+        "--export-dir",
+        metavar="DIR",
+        default=None,
+        help="Root output directory (default: ./exports).",
+    )
+    args = parser.parse_args()
+
     install = find_installation()
 
-    saves = list_workshop(install["workshop"])
-    save_path = choose_game(saves, "workshop")
+    output_dir = Path(args.export_dir) if args.export_dir else Path.cwd() / "exports"
 
-    if save_path is None:
-        return
+    if args.file:
+        save_path = Path(args.file)
+
+        if not save_path.exists():
+            print(f"File not found: {save_path}")
+            return
+
+    else:
+        saves = list_workshop(install["workshop"])
+        save_path = choose_game(saves, "workshop")
+
+        if save_path is None:
+            return
 
     save = load_save(save_path)
 
@@ -534,7 +566,7 @@ def main():
     print_summary(game)
 
     if prompt_yes_no("Create print/model exports now", default=True):
-        export_game(game, install, Path.cwd() / "exports")
+        export_game(game, install, output_dir)
 
 
 if __name__ == "__main__":
