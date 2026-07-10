@@ -1,7 +1,6 @@
 # TTS to PnP Converter
 
-Converts **Tabletop Simulator** workshop mods into print-and-play (PnP) PDFs
-and 3D printing files.
+A laregely vibecoded tool that automatically converts **Tabletop Simulator** workshop mods into print-and-play (PnP) PDFs and 3D printing files.
 
 **Tabletop Simulator is not required.** You can download a mod's save file
 from a workshop mirror site and feed it directly to this tool — it will
