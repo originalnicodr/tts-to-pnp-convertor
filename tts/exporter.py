@@ -396,6 +396,140 @@ def export_models_to_stl(game, output_dir: Path, scale_factor: float):
     return outputs, missing
 
 
+def dump_images(game, output_dir: Path) -> int:
+    """Copy every individual game image to *output_dir* as plain PNG/image files.
+
+    The print-copy count is embedded in each filename as ``_x{N}`` so it is
+    clear how many copies of each image need to be printed.  Duplicate cards
+    (same face position in a deck sheet) are saved once with the combined count
+    rather than as separate files.
+
+    Directory layout::
+
+        output_dir/
+            cards/
+                <deck-name>/
+                    0001_x2_front.png
+                    0001_x2_back.png
+                    …
+            boards/
+                <board-name>_x1.<ext>
+                …
+            tiles/
+                <tile-name>_x1.<ext>
+                <tile-name>_back_x1.<ext>
+                …
+            tokens/
+                <token-name>_x1.<ext>
+                …
+            models/
+                <model-name>_x{count}.<ext>
+                …
+
+    Returns the total number of files written.
+    """
+    from collections import Counter
+
+    cache = ImageCache()
+    count = 0
+
+    # --- Cards (cropped from sprite sheets, deduplicated with copy count) ----
+    for deck in game.decks:
+        deck_dir = output_dir / "cards" / slugify(deck.name)
+        deck_dir.mkdir(parents=True, exist_ok=True)
+        sheets = {sheet.deck_key: sheet for sheet in deck.sheets}
+
+        copy_counts: Counter = Counter(
+            (card.deck_key, card.column, card.row) for card in deck.cards
+        )
+        seen_keys: set = set()
+
+        for card in deck.cards:
+            sheet = sheets.get(card.deck_key)
+            if sheet is None:
+                continue
+
+            face_key = (card.deck_key, card.column, card.row)
+            if face_key in seen_keys:
+                continue
+            seen_keys.add(face_key)
+
+            copies = copy_counts[face_key]
+            name_base = f"{card.card_id:04d}_x{copies}"
+
+            if sheet.face and sheet.face.local_path:
+                try:
+                    img = crop_sheet_card(
+                        cache,
+                        sheet.face.local_path,
+                        sheet.num_width,
+                        sheet.num_height,
+                        card.column,
+                        card.row,
+                        deck.sideways,
+                    )
+                    if img:
+                        img.save(deck_dir / f"{name_base}_front.png")
+                        count += 1
+                except Exception:
+                    pass
+
+            if sheet.back and sheet.back.local_path:
+                try:
+                    img = load_card_back(cache, deck, sheet, card)
+                    if img:
+                        img.save(deck_dir / f"{name_base}_back.png")
+                        count += 1
+                except Exception:
+                    pass
+
+    # --- Boards --------------------------------------------------------------
+    for board in game.boards:
+        if board.image and board.image.local_path:
+            dest_dir = output_dir / "boards"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            src = Path(board.image.local_path)
+            shutil.copy2(src, dest_dir / (slugify(board.name) + "_x1" + src.suffix))
+            count += 1
+
+    # --- Tiles ---------------------------------------------------------------
+    for tile in game.tiles:
+        dest_dir = output_dir / "tiles"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for asset, face_suffix in ((tile.image, ""), (tile.back, "_back")):
+            if asset and asset.local_path:
+                src = Path(asset.local_path)
+                shutil.copy2(
+                    src,
+                    dest_dir / (slugify(tile.name) + face_suffix + "_x1" + src.suffix),
+                )
+                count += 1
+
+    # --- Tokens --------------------------------------------------------------
+    for token in game.tokens:
+        if token.image and token.image.local_path:
+            dest_dir = output_dir / "tokens"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            src = Path(token.image.local_path)
+            shutil.copy2(src, dest_dir / (slugify(token.name) + "_x1" + src.suffix))
+            count += 1
+
+    # --- Model textures ------------------------------------------------------
+    for model in game.models:
+        if model.texture and model.texture.local_path:
+            dest_dir = output_dir / "models"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            src = Path(model.texture.local_path)
+            copies = model.count if model.count else 1
+            shutil.copy2(
+                src,
+                dest_dir / (slugify(model.name) + f"_x{copies}" + src.suffix),
+            )
+            count += 1
+
+    return count
+
+
 def crop_sheet_card(cache, path, num_width, num_height, column, row, sideways):
 
     if path is None or num_width is None or num_height is None:

@@ -13,6 +13,7 @@ from tts.exporter import export_model_textures_pdf
 from tts.exporter import export_models_to_stl
 from tts.exporter import export_packed_images
 from tts.exporter import export_standalone_images
+from tts.exporter import dump_images
 from tts.exporter import slugify
 from tts.exporter import suggest_card_preset
 from tts.install import find_installation
@@ -345,7 +346,7 @@ def _collect_failed_assets(game):
     return items
 
 
-def export_game(game, install, output_dir: Path):
+def export_game(game, install, output_dir: Path, dump_images_flag: bool = False):
 
     resolver = AssetResolver(install)
     resolution = resolver.resolve_game(game)
@@ -495,6 +496,13 @@ def export_game(game, install, output_dir: Path):
     for path in outputs:
         print(path)
 
+    if dump_images_flag:
+        images_dir = export_root / "images"
+        print()
+        print(f"Dumping individual images to: {images_dir}")
+        n = dump_images(game, images_dir)
+        print(f"  {n} image(s) written.")
+
     failed = _collect_failed_assets(game)
 
     if failed:
@@ -539,6 +547,16 @@ def main():
         default=None,
         help="Root output directory (default: ./exports).",
     )
+    parser.add_argument(
+        "--dump-images",
+        action="store_true",
+        default=False,
+        help=(
+            "Also copy every individual image (cards cropped from sheets, "
+            "boards, tiles, tokens, model textures) to an images/ subfolder "
+            "inside the export directory."
+        ),
+    )
     args = parser.parse_args()
 
     install = find_installation()
@@ -566,7 +584,7 @@ def main():
     print_summary(game)
 
     if prompt_yes_no("Create print/model exports now", default=True):
-        export_game(game, install, output_dir)
+        export_game(game, install, output_dir, dump_images_flag=args.dump_images)
 
 
 if __name__ == "__main__":
