@@ -40,4 +40,3 @@ def find_installation():
 
         "saved_objects": tts / "Saves" / "Saved Objects",
     }
-

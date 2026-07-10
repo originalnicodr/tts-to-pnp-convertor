@@ -184,7 +184,7 @@ def prompt_card_preset(game):
             dims_str = "enter custom dimensions"
         else:
             w, h = CARD_PRESETS[name]
-            dims_str = f"{w} × {h} mm"
+            dims_str = f"{w} x {h} mm"
 
         hint = "  [suggested]" if name == suggestion else ""
         print(f"{index}) {name} — {dims_str}{hint}")
@@ -322,22 +322,22 @@ def _collect_failed_assets(game):
 
     for deck in game.decks:
         for sheet in deck.sheets:
-            _check(f"Deck '{deck.name}' \u2014 face sheet", sheet.face)
-            _check(f"Deck '{deck.name}' \u2014 back sheet", sheet.back)
+            _check(f"Deck '{deck.name}' - face sheet", sheet.face)
+            _check(f"Deck '{deck.name}' - back sheet", sheet.back)
 
     for board in game.boards:
         _check(f"Board '{board.name}'", board.image)
 
     for tile in game.tiles:
-        _check(f"Tile '{tile.name}' \u2014 face", tile.image)
-        _check(f"Tile '{tile.name}' \u2014 back", tile.back)
+        _check(f"Tile '{tile.name}' - face", tile.image)
+        _check(f"Tile '{tile.name}' - back", tile.back)
 
     for token in game.tokens:
         _check(f"Token '{token.name}'", token.image)
 
     for model in game.models:
-        _check(f"Model '{model.name}' \u2014 mesh", model.mesh)
-        _check(f"Model '{model.name}' \u2014 texture", model.texture)
+        _check(f"Model '{model.name}' - mesh", model.mesh)
+        _check(f"Model '{model.name}' - texture", model.texture)
 
     for manual in game.manuals:
         _check(f"Manual '{manual.name}'", manual.pdf)

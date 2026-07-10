@@ -33,7 +33,7 @@ def normalize_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Content-Type → file extension
+# Content-Type -> file extension
 # ---------------------------------------------------------------------------
 
 _CT_EXT: dict[str, str] = {
@@ -134,10 +134,10 @@ def download_missing_assets(
     downloaded = 0
     still_missing: list[str] = []
 
-    # url → Path that was downloaded (or None if it failed)
+    # url -> Path that was downloaded (or None if it failed)
     url_cache: dict[str, Path | None] = {}
 
-    images = install["images"]
+    images_dir = install["images"]
     models_dir = install["models"]
     pdf_dir = install["pdf"]
 
@@ -175,24 +175,24 @@ def download_missing_assets(
 
     for deck in game.decks:
         for sheet in deck.sheets:
-            try_asset(sheet.face, images)
-            try_asset(sheet.back, images)
-        try_asset(deck.face, images)
-        try_asset(deck.back, images)
+            try_asset(sheet.face, images_dir)
+            try_asset(sheet.back, images_dir)
+        try_asset(deck.face, images_dir)
+        try_asset(deck.back, images_dir)
 
     for board in game.boards:
-        try_asset(board.image, images)
+        try_asset(board.image, images_dir)
 
     for tile in game.tiles:
-        try_asset(tile.image, images)
-        try_asset(tile.back, images)
+        try_asset(tile.image, images_dir)
+        try_asset(tile.back, images_dir)
 
     for token in game.tokens:
-        try_asset(token.image, images)
+        try_asset(token.image, images_dir)
 
     for model in game.models:
         try_asset(model.mesh, models_dir)
-        try_asset(model.texture, images)
+        try_asset(model.texture, images_dir)
 
     for manual in game.manuals:
         try_asset(manual.pdf, pdf_dir)
