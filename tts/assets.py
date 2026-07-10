@@ -1,15 +1,29 @@
+"""Resolve TTS asset URLs to files already present in the local cache."""
+
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .models import Game
+from .models import Asset, Game
 
 
 def sanitize_url(url: str) -> str:
+    """Strip every non-alphanumeric character from *url*.
+
+    The result is the TTS-compatible cache key used as a filename prefix.
+    """
 
     return "".join(ch for ch in url if ch.isalnum())
 
 
-def asset_lookup_keys(url: str):
+def asset_lookup_keys(url: str) -> list[str]:
+    """Return candidate cache-key strings for *url*, ordered most-to-least specific.
+
+    TTS names cached files by sanitizing the full URL, but the exact variant
+    used has changed across client versions and CDN migrations.  This function
+    generates several progressively shorter keys (full URL, path-only, last
+    1/2/3 path segments) so the resolver can find files regardless of which
+    naming convention was in use when they were cached.
+    """
 
     parsed = urlparse(url)
     segments = [segment for segment in parsed.path.split("/") if segment]
@@ -36,13 +50,25 @@ def asset_lookup_keys(url: str):
 
 
 class AssetResolver:
+    """Resolve TTS asset URLs to files already present in the local TTS cache.
 
-    def __init__(self, install):
+    Pass the dict returned by :func:`~tts.install.find_installation` to the
+    constructor, then call :meth:`resolve_game` to populate
+    :attr:`~tts.models.Asset.local_path` on every asset in a
+    :class:`~tts.models.Game`.
+    """
 
+    def __init__(self, install: dict[str, Path]) -> None:
         self.install = install
-        self._files = {}
+        self._files: dict[Path, list[Path]] = {}
 
-    def resolve_game(self, game: Game):
+    def resolve_game(self, game: Game) -> dict[str, int | list[str]]:
+        """Attempt to resolve every asset URL in *game* to a local file path.
+
+        Returns a dict with:
+        - ``"resolved"``: number of assets successfully located.
+        - ``"missing"``: list of URLs that could not be found in the cache.
+        """
 
         resolved = 0
         missing = []
@@ -78,7 +104,17 @@ class AssetResolver:
             "missing": missing,
         }
 
-    def _resolve_asset(self, asset, directories, missing):
+    def _resolve_asset(
+        self,
+        asset: Asset | None,
+        directories: list[Path],
+        missing: list[str],
+    ) -> int:
+        """Try to locate *asset* in the local cache directories.
+
+        Sets ``asset.local_path`` and returns 1 on success.  Appends the URL
+        to *missing* and returns 0 if the file cannot be found.
+        """
 
         if asset is None or asset.url is None:
             return 0
@@ -95,7 +131,13 @@ class AssetResolver:
         asset.local_path = local_path
         return 1
 
-    def find_cached_asset(self, url: str, directories: list[Path]):
+    def find_cached_asset(self, url: str, directories: list[Path]) -> Path | None:
+        """Search *directories* for a cached file that matches *url*.
+
+        Tries several key variants (see :func:`asset_lookup_keys`) with
+        exact-name, prefix, and substring matching.  Returns the best match
+        or ``None``.
+        """
 
         lookup_keys = asset_lookup_keys(url)
 
@@ -130,7 +172,8 @@ class AssetResolver:
 
         return None
 
-    def _directory_files(self, directory: Path):
+    def _directory_files(self, directory: Path) -> list[Path]:
+        """Return all files in *directory*, with results cached per directory path."""
 
         if directory not in self._files:
             self._files[directory] = [path for path in directory.iterdir() if path.is_file()]

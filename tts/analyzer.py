@@ -1,7 +1,16 @@
-from .models import *
+"""Parse a TTS save-file dict into the domain model defined in :mod:`tts.models`."""
+
+from .models import Asset, Board, Deck, DeckCard, DeckSheet, Game, Manual, Model, Tile, Token
 
 
-def analyze(save):
+def analyze(save: dict) -> Game:
+    """Parse a TTS save-file dict and return a fully populated :class:`~tts.models.Game`.
+
+    The ``TableURL`` top-level field, if present, is included as a ``Board``
+    named *Game Mat*.  All ``ObjectStates`` are processed recursively.
+    After analysis, model entries that share the same mesh URL are
+    deduplicated and their instance counts are summed.
+    """
 
     game = Game(save.get("SaveName", "Unknown"))
 
@@ -20,7 +29,13 @@ def analyze(save):
     return game
 
 
-def _deduplicate_models(models):
+def _deduplicate_models(models: list[Model]) -> list[Model]:
+    """Merge :class:`~tts.models.Model` entries that share the same mesh URL.
+
+    Each group of duplicates is collapsed into the first occurrence with
+    ``count`` incremented for each additional entry.  Models without a mesh
+    URL are kept as-is at the end of the list.
+    """
 
     seen = {}
     no_mesh = []
@@ -40,7 +55,14 @@ def _deduplicate_models(models):
     return list(seen.values()) + no_mesh
 
 
-def analyze_object(obj, game):
+def analyze_object(obj: dict, game: Game) -> None:
+    """Classify a single TTS ``ObjectState`` dict and append it to *game*.
+
+    Handles: ``CustomDeck`` (cards), ``CustomBoard`` (boards),
+    ``CustomImage`` (tiles), ``CustomToken`` (tokens), ``CustomMesh`` (3-D
+    models), ``Custom_PDF`` (manuals), and unrecognised built-in pieces.
+    Recurses into ``ContainedObjects`` for bags and nested containers.
+    """
 
     nickname = obj.get("Nickname", "").strip()
 
@@ -160,7 +182,12 @@ def analyze_object(obj, game):
         analyze_object(child, game)
 
 
-def extract_deck_cards(obj):
+def extract_deck_cards(obj: dict) -> list[DeckCard]:
+    """Return the list of :class:`~tts.models.DeckCard` entries encoded in *obj*.
+
+    Works for both multi-card deck objects (``DeckIDs`` list) and single-card
+    objects (``CardID`` integer).
+    """
 
     card_ids = obj.get("DeckIDs")
 
@@ -201,7 +228,13 @@ def extract_deck_cards(obj):
     return cards
 
 
-def extract_deck_sheets(custom_deck, cards):
+def extract_deck_sheets(custom_deck: dict, cards: list[DeckCard]) -> list[DeckSheet]:
+    """Build :class:`~tts.models.DeckSheet` objects from the ``CustomDeck`` mapping.
+
+    Only sheet entries whose key appears in *cards* are included, so unused
+    sheet definitions (e.g. from sub-decks that were split apart in TTS) are
+    silently dropped.
+    """
 
     used_keys = {card.deck_key for card in cards}
     sheets = []
