@@ -1,8 +1,11 @@
 # TTS to PnP Converter
 
 Converts **Tabletop Simulator** workshop mods into print-and-play (PnP) PDFs
-and 3D printing files, using only the assets that TTS already cached on your
-machine — plus automatic download for anything that is missing.
+and 3D printing files.
+
+**Tabletop Simulator is not required.** You can download a mod's save file
+from a workshop mirror site and feed it directly to this tool — it will
+download all referenced assets automatically.
 
 ---
 
@@ -24,19 +27,44 @@ pip install -r requirements.txt
 ## Usage
 
 ```
+python cli.py [SAVE_FILE] [--export-dir DIR] [--dump-images]
+```
+
+| Argument | Description |
+|---|---|
+| `SAVE_FILE` | Path to a TTS save file. When omitted, a browser of your local TTS Workshop folder is shown. |
+| `--export-dir DIR` | Root output directory. Defaults to `./exports`. |
+| `--dump-images` | Also export every image as an individual file alongside the PDFs (see [Image dump](#image-dump)). |
+
+### Interactive workshop browser (TTS installed)
+
+```
 python cli.py
 ```
 
-The script will:
+Lists every mod in your local TTS Workshop cache, lets you pick one, then
+runs the full interactive export flow.
 
-1. List every game in your TTS Workshop folder.
-2. Let you pick one.
-3. Show a summary of what was found (decks, boards, tiles, tokens, models, manuals).
-4. Resolve all asset URLs against the local TTS image/model cache.
-5. Automatically download any assets not yet cached.
-6. Ask which types of content you want to export.
-7. Ask for PDF options (page size, DPI, card preset, etc.).
-8. Write everything to `exports/<game-name>/`.
+### Direct file (TTS not required)
+
+```
+python cli.py path/to/WorkshopUpload
+python cli.py path/to/save.json
+python cli.py path/to/save.json --export-dir ~/pnp
+```
+
+Pass any supported workshop file directly to skip the workshop browser.  All
+assets referenced by the save file that are not already cached locally will
+be downloaded automatically.
+
+The interactive export flow is the same in both modes:
+
+1. Show a summary (decks, boards, tiles, tokens, models, manuals).
+2. Resolve all asset URLs against the local TTS image/model cache.
+3. Download anything not yet cached.
+4. Ask which types of content to export.
+5. Ask for PDF options (page size, DPI, card preset, etc.).
+6. Write everything to `<export-dir>/<game-name>/`.
 
 ---
 
@@ -45,12 +73,13 @@ The script will:
 | Content | Output |
 |---|---|
 | Card decks | `cards-fronts.pdf` + `cards-backs.pdf` (or `cards-interleaved.pdf`) |
-| Game boards | `boards.pdf`|
+| Game boards | `boards.pdf` |
 | Tiles | `tiles.pdf` |
 | Tokens | `tokens.pdf` |
 | 3-D models | `models/<name>.stl` + `models/<name>.<ext>` texture |
 | Model textures | `models/model-textures.pdf` |
 | Rulebooks / manuals | Copied directly as PDF |
+| Individual images | `images/` subtree (with `--dump-images`, see below) |
 | Missing assets | `missing-assets.txt` (name + URL for anything that could not be fetched) |
 
 ### Card export options
@@ -79,26 +108,60 @@ The script will:
 * The count of identical models is appended as `-x<N>` so you know how many
   copies to print.
 
+### Image dump
+
+Pass `--dump-images` to write every game image as an individual file in an
+`images/` folder inside the export directory.  This is useful when the PDF
+layout doesn't suit your printer or you want to print specific cards yourself.
+
+```
+exports/<game-name>/
+    images/
+        cards/<deck-name>/
+            0001_x2_front.png   <- card ID 1, needs 2 copies
+            0001_x2_back.png
+            …
+        boards/
+            game-mat_x1.jpg
+        tiles/
+            forest-tile_x1.png
+            forest-tile_back_x1.png
+        tokens/
+            gold-coin_x1.png
+        models/
+            tower_x3.jpg        <- 3 copies of this model in the scene
+```
+
+The `_x{N}` suffix in every filename tells you exactly how many copies to
+print.  Duplicate cards (the same face appearing multiple times in a deck)
+are written once with the combined count rather than as separate files.
+
 ---
 
-## TTS installation paths (Windows)
+## TTS installation paths
 
-| Cache folder | Path |
+The tool detects the correct path automatically based on your operating system.
+If the folders do not exist they are created on first run.
+
+| OS | Path |
 |---|---|
-| Workshop mods | `Documents\My Games\Tabletop Simulator\Mods\Workshop\` |
-| Images | `Documents\My Games\Tabletop Simulator\Mods\Images\` |
-| Models | `Documents\My Games\Tabletop Simulator\Mods\Models\` |
-| PDFs | `Documents\My Games\Tabletop Simulator\Mods\PDF\` |
+| Windows | `Documents\My Games\Tabletop Simulator\` |
+| macOS | `~/Library/Tabletop Simulator/` |
+| Linux | `~/.local/share/Tabletop Simulator/` |
 
-The tool reads `find_installation()` in `tts/install.py` to locate these
-folders automatically.
+| Cache folder | Subfolder |
+|---|---|
+| Workshop mods | `Mods\Workshop\` |
+| Images | `Mods\Images\` |
+| Models | `Mods\Models\` |
+| PDFs | `Mods\PDF\` |
 
 ---
 
 ## Known limitations
 
 * **Built-in TTS pieces** (pawns, dice, checkers, …) use geometry that is
-  bundled with the TTS application itself and is not stored in your Documents
+  bundled with the TTS application itself and is not stored in the cache
   folder. These cannot be exported. The tool reports how many such pieces were
   found but skipped.
 * **Expired URLs** — some older mods reference hosting that no longer exists
