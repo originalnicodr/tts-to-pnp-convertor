@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageOps
-
+from rectpack import newPacker
 
 PAGE_SIZES_MM = {
     "A3": (297.0, 420.0),
@@ -238,43 +238,22 @@ def export_packed_images(items, output_path: Path, options, default_item_max_mm:
         prepared.append(scaled)
 
     pages = []
-    page = Image.new("RGB", (page_w, page_h), "white")
-    x, y = margin, margin
-    row_h = 0
-    has_content = False
+    prepared.sort(
+        key=lambda img: img.width * img.height,
+        reverse=True,
+    )
 
-    for img in prepared:
+    for placements in pack_images(prepared, avail_w, avail_h, margin, gutter):
 
-        iw, ih = img.size
+        page = Image.new("RGB", (page_w, page_h), "white")
 
-        if iw > avail_w:
-            if has_content:
-                pages.append(page)
-            page = Image.new("RGB", (page_w, page_h), "white")
-            fit = ImageOps.contain(img, (avail_w, avail_h), Image.Resampling.LANCZOS)
-            page.paste(fit, (margin, margin))
-            pages.append(page)
-            page = Image.new("RGB", (page_w, page_h), "white")
-            x, y, row_h, has_content = margin, margin, 0, False
-            continue
+        for img, x, y, rotated in placements:
 
-        if x + iw > page_w - margin and x > margin:
-            x = margin
-            y += row_h + gutter
-            row_h = 0
+            if rotated:
+                img = img.rotate(90, expand=True)
 
-        if y + ih > page_h - margin:
-            if has_content:
-                pages.append(page)
-            page = Image.new("RGB", (page_w, page_h), "white")
-            x, y, row_h, has_content = margin, margin, 0, False
+            page.paste(img, (x, y))
 
-        page.paste(img, (x, y))
-        x += iw + gutter
-        row_h = max(row_h, ih)
-        has_content = True
-
-    if has_content:
         pages.append(page)
 
     if pages:
@@ -282,6 +261,56 @@ def export_packed_images(items, output_path: Path, options, default_item_max_mm:
 
     return ([output_path] if pages else []), missing
 
+def pack_images(prepared, page_w, page_h, margin, gutter):
+
+    usable_w = page_w - 2 * margin
+    usable_h = page_h - 2 * margin
+
+    packer = newPacker(
+        rotation=True,
+    )
+
+    images = {}
+
+    for rid, img in enumerate(prepared):
+        images[rid] = img
+
+        packer.add_rect(
+            img.width + gutter,
+            img.height + gutter,
+            rid=rid,
+        )
+
+    packer.add_bin(
+        usable_w,
+        usable_h,
+        count=len(prepared),
+    )
+
+    packer.pack()
+
+    pages = {}
+
+    for bin_index, x, y, w, h, rid in packer.rect_list():
+
+        img = images[rid]
+
+        # rectpack swaps width/height when rotated.
+        rotated = (
+            w == img.height + gutter and
+            h == img.width + gutter
+        )
+
+        pages.setdefault(bin_index, []).append(
+            (
+                img,
+                margin + x,
+                margin + y,
+                rotated,
+            )
+        )
+
+    return [pages[i] for i in sorted(pages)]
 
 def compute_obj_bounds(obj_path: Path, scale_factor: float):
 
