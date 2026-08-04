@@ -464,7 +464,11 @@ def dump_images(game, output_dir: Path) -> int:
 
     # --- Cards (cropped from sprite sheets, deduplicated with copy count) ----
     for deck in game.decks:
-        deck_dir = output_dir / "cards" / slugify(deck.name)
+        deck_name: str = slugify(deck.name)
+        # Some games have a deck named "Con" which is a reserved keyword in Windows, so we rename it to avoid issues.
+        if deck_name.lower() == "con":
+            deck_name += "_"
+        deck_dir = output_dir / "cards" / deck_name
         deck_dir.mkdir(parents=True, exist_ok=True)
         sheets = {sheet.deck_key: sheet for sheet in deck.sheets}
 
