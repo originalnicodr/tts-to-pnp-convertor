@@ -580,8 +580,8 @@ def crop_sheet_card(cache, path, num_width, num_height, column, row, sideways):
     bottom = round((row + 1) * cell_height)
     cropped = image.crop((left, top, right, bottom))
 
-    if sideways:
-        cropped = cropped.rotate(90, expand=True)
+    #if sideways:
+    #    cropped = cropped.rotate(90, expand=True)
 
     return cropped
 
@@ -604,8 +604,8 @@ def load_card_back(cache, deck, sheet, card):
 
     back = cache.load(sheet.back.local_path).copy()
 
-    if deck.sideways:
-        back = back.rotate(90, expand=True)
+    #if deck.sideways:
+    #    back = back.rotate(90, expand=True)
 
     return back
 
