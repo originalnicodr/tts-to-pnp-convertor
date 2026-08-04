@@ -56,6 +56,8 @@ class Deck:
     back: Asset | None = None
 
     sideways: bool = False
+    scale_x: float | None = None
+    scale_z: float | None = None
     sheets: list[DeckSheet] = field(default_factory=list)
     cards: list[DeckCard] = field(default_factory=list)
 

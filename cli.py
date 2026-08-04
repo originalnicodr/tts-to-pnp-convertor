@@ -6,7 +6,8 @@ from tts.downloader import download_missing_assets
 from tts.exporter import CARD_PRESETS
 from tts.exporter import PAGE_SIZES_MM
 from tts.exporter import PdfExportOptions
-from tts.exporter import detect_card_aspect_ratio
+from tts.exporter import DeckSizeGroup
+from tts.exporter import deck_cell_size
 from tts.exporter import export_cards
 from tts.exporter import export_manuals
 from tts.exporter import export_model_textures_pdf
@@ -14,6 +15,7 @@ from tts.exporter import export_models_to_stl
 from tts.exporter import export_packed_images
 from tts.exporter import export_standalone_images
 from tts.exporter import dump_images
+from tts.exporter import group_decks_by_aspect_ratio
 from tts.exporter import slugify
 from tts.exporter import suggest_card_preset
 from tts.install import find_installation
@@ -168,10 +170,80 @@ def choose_game(paths, source_name):
             return entries[selected - 1][0]
 
 
-def prompt_card_preset(game):
+def _find_preset_name(w, h):
+    """Return the CARD_PRESETS key whose dimensions match (w, h), or None."""
 
-    card_w_px, card_h_px = detect_card_aspect_ratio(game)
-    suggestion = suggest_card_preset(card_w_px, card_h_px)
+    for name, dims in CARD_PRESETS.items():
+        if dims == (w, h):
+            return name
+
+    return None
+
+
+def _next_suggestion(prev_preset_name, ar_suggestion):
+    """Return a card-size suggestion for the next group.
+
+    Uses *ar_suggestion* (the AR-based best match) but biases toward the
+    next-smaller standard size when *ar_suggestion* is as large or larger
+    than the preset chosen for the previous group.
+    """
+
+    if prev_preset_name is None or prev_preset_name not in CARD_PRESETS:
+        return ar_suggestion
+
+    by_area = sorted(CARD_PRESETS, key=lambda k: CARD_PRESETS[k][0] * CARD_PRESETS[k][1], reverse=True)
+    prev_area = CARD_PRESETS[prev_preset_name][0] * CARD_PRESETS[prev_preset_name][1]
+    ar_area = CARD_PRESETS[ar_suggestion][0] * CARD_PRESETS[ar_suggestion][1]
+
+    if ar_area < prev_area:
+        return ar_suggestion
+
+    # AR suggestion is the same size or larger — suggest the next smaller.
+    prev_idx = by_area.index(prev_preset_name)
+    next_idx = prev_idx + 1
+    return by_area[next_idx] if next_idx < len(by_area) else ar_suggestion
+
+
+def _find_anchor_deck(decks):
+    """Return (deck, preset_name, cell_w_px, cell_h_px) for the deck with TTS
+    scale data whose pixel AR best matches any standard card preset, or None."""
+
+    best = None
+    best_error = float("inf")
+
+    for deck in decks:
+        if not deck.scale_x:
+            continue
+        cell_w, cell_h = deck_cell_size(deck)
+        if not cell_w or not cell_h:
+            continue
+        preset = suggest_card_preset(cell_w, cell_h)
+        pw, ph = CARD_PRESETS[preset]
+        ar_error = abs((cell_w / cell_h) - (pw / ph)) / (pw / ph)
+        if ar_error < best_error:
+            best_error = ar_error
+            best = (deck, preset, cell_w, cell_h)
+
+    return best
+
+
+def _snap_to_preset(w_mm, h_mm, tolerance=0.05):
+    """Return the CARD_PRESETS name if (w_mm, h_mm) is within *tolerance* of
+    any known preset in both dimensions, otherwise None."""
+
+    for name, (pw, ph) in CARD_PRESETS.items():
+        if abs(w_mm - pw) / pw <= tolerance and abs(h_mm - ph) / ph <= tolerance:
+            return name
+    return None
+
+
+def _prompt_one_card_preset(suggestion, cell_w_px, cell_h_px):
+    """Prompt the user for a card-size preset and fit mode.
+
+    *suggestion* is the pre-selected default preset name.
+    *cell_w_px* / *cell_h_px* are the source image cell dimensions used to
+    detect aspect-ratio mismatches and offer the fit-mode prompt.
+    """
 
     print()
     print("Card size preset")
@@ -216,12 +288,10 @@ def prompt_card_preset(game):
             else:
                 chosen_w, chosen_h = CARD_PRESETS[name]
 
-    # Offer a fit-mode choice when the card images have a noticeably
-    # different aspect ratio than the selected preset.
     fit_mode = "width"
 
-    if card_w_px and card_h_px and chosen_w and chosen_h:
-        img_ar = card_w_px / card_h_px
+    if cell_w_px and cell_h_px and chosen_w and chosen_h:
+        img_ar = cell_w_px / cell_h_px
         preset_ar = chosen_w / chosen_h
 
         if abs(img_ar - preset_ar) / preset_ar > 0.02:
@@ -239,6 +309,170 @@ def prompt_card_preset(game):
             fit_mode = ("width", "height", "stretch")[fit_idx]
 
     return chosen_w, chosen_h, fit_mode
+
+
+def prompt_card_groups(game):
+    """Detect deck aspect-ratio groups and prompt the user for a card-size
+    preset per group.
+
+    Returns a list of :class:`~tts.exporter.DeckSizeGroup`.
+    """
+
+    groups = group_decks_by_aspect_ratio(game.decks)
+    result = []
+    prev_preset_name = None
+
+    for group_index, (group_ar, group_decks) in enumerate(groups):
+
+        total_cards = sum(d.card_count for d in group_decks)
+
+        if len(groups) > 1:
+            deck_names = ", ".join(d.name for d in group_decks)
+            print()
+            print(f"Card size — group {group_index + 1}/{len(groups)}")
+            print(f"  Decks : {deck_names}  ({total_cards} cards)")
+            if group_ar:
+                print(f"  Pixel AR: {group_ar:.3f}")
+
+        cell_w_px, cell_h_px = deck_cell_size(group_decks[0]) if group_decks else (None, None)
+        ar_suggestion = suggest_card_preset(cell_w_px, cell_h_px)
+        suggestion = _next_suggestion(prev_preset_name, ar_suggestion)
+
+        w, h, fit_mode = _prompt_one_card_preset(suggestion, cell_w_px, cell_h_px)
+
+        prev_preset_name = _find_preset_name(w, h)
+        label = prev_preset_name or f"group-{group_index + 1}"
+
+        result.append(DeckSizeGroup(
+            label=label,
+            deck_ids=frozenset(id(d) for d in group_decks),
+            width_mm=w,
+            height_mm=h,
+            fit_mode=fit_mode,
+        ))
+
+    return result
+
+
+def prompt_card_sizes(game):
+    """Determine physical card sizes for all decks using TTS scale calibration.
+
+    Finds the deck whose pixel AR best matches a standard preset, uses it as
+    an anchor to derive a TTS-unit → mm conversion factor, then auto-calculates
+    physical sizes for every other deck.  Presents a summary table with
+    per-group override prompts.
+
+    Falls back to :func:`prompt_card_groups` when no deck has both TTS scale
+    data and a loaded image.
+    """
+
+    anchor_info = _find_anchor_deck(game.decks)
+
+    if anchor_info is None:
+        return prompt_card_groups(game)
+
+    anchor_deck, suggested_preset, cell_w, cell_h = anchor_info
+
+    print()
+    print(f'Reference deck: "{anchor_deck.name}"  (TTS scale {anchor_deck.scale_x:.3f})')
+
+    w_anchor, h_anchor, fit_mode_default = _prompt_one_card_preset(
+        suggested_preset, cell_w, cell_h
+    )
+
+    sx_anchor = anchor_deck.scale_x
+    sz_anchor = anchor_deck.scale_z or anchor_deck.scale_x
+    mm_per_scale_w = w_anchor / sx_anchor
+    mm_per_scale_h = h_anchor / sz_anchor
+
+    def _compute_size(deck):
+        sx = deck.scale_x or sx_anchor
+        sz = deck.scale_z or sz_anchor
+        w_raw = sx * mm_per_scale_w
+        h_raw = sz * mm_per_scale_h
+
+        # If the deck's image pixel AR differs significantly from the
+        # TTS-scale-derived AR the card is a non-standard shape.  Preserve
+        # the physical area but reshape the slot to match the image
+        # proportions so there is no wasted white space when printing.
+        cell_w_d, cell_h_d = deck_cell_size(deck)
+        corrected = False
+        if cell_w_d and cell_h_d:
+            img_ar = cell_w_d / cell_h_d
+            computed_ar = w_raw / h_raw
+            if abs(img_ar - computed_ar) / computed_ar > 0.10:
+                area = w_raw * h_raw
+                w_raw = (area * img_ar) ** 0.5
+                h_raw = (area / img_ar) ** 0.5
+                corrected = True
+
+        return (round(w_raw, 1), round(h_raw, 1), corrected)
+
+    # Group decks sharing the same computed physical size.
+    size_to_decks: dict = {}
+    size_corrected: dict = {}
+    for deck in game.decks:
+        w, h, corrected = _compute_size(deck)
+        size_to_decks.setdefault((w, h), []).append(deck)
+        if corrected:
+            size_corrected[(w, h)] = True
+
+    # Mutable group list: [w_mm, h_mm, fit_mode, [deck, ...]]
+    groups = sorted(
+        [[w, h, fit_mode_default, decks] for (w, h), decks in size_to_decks.items()],
+        key=lambda g: g[0] * g[1],
+        reverse=True,
+    )
+
+    # Summary table with override loop.
+    while True:
+        print()
+        print(f"Computed card sizes  ({mm_per_scale_w:.1f} mm / TTS unit):")
+        print()
+        for idx, (w, h, fm, group_decks) in enumerate(groups, start=1):
+            names = ", ".join(f'"{d.name}"' for d in group_decks)
+            total = sum(d.card_count for d in group_decks)
+            preset_hint = _snap_to_preset(w, h)
+            preset_str = f"  ({preset_hint})" if preset_hint else ""
+            ar_note = "  [pixel AR applied]" if size_corrected.get((w, h)) else ""
+            print(f"  [{idx}] {names}")
+            print(f"       {w} × {h} mm{preset_str}{ar_note}  —  {total} cards")
+        print()
+
+        raw = input("Press Enter to accept, or enter a group number to override > ").strip()
+
+        if not raw:
+            break
+
+        try:
+            override_idx = int(raw)
+        except ValueError:
+            continue
+
+        if not (1 <= override_idx <= len(groups)):
+            continue
+
+        g = groups[override_idx - 1]
+        override_names = ", ".join(f'"{d.name}"' for d in g[3])
+        print(f'\n  Overriding: {override_names}  (computed: {g[0]} × {g[1]} mm)')
+        cell_w_g, cell_h_g = deck_cell_size(g[3][0]) if g[3] else (None, None)
+        preset_hint = _snap_to_preset(g[0], g[1]) or suggest_card_preset(cell_w_g, cell_h_g)
+        new_w, new_h, new_fm = _prompt_one_card_preset(preset_hint, cell_w_g, cell_h_g)
+        g[0], g[1], g[2] = new_w, new_h, new_fm
+
+    # Build final DeckSizeGroup list.
+    result = []
+    for w, h, fm, group_decks in groups:
+        label = _snap_to_preset(w, h) or f"{w}x{h}"
+        result.append(DeckSizeGroup(
+            label=label,
+            deck_ids=frozenset(id(d) for d in group_decks),
+            width_mm=w,
+            height_mm=h,
+            fit_mode=fm,
+        ))
+
+    return result
 
 
 def prompt_export_targets(game):
@@ -289,11 +523,17 @@ def prompt_pdf_options(include_cards, include_boards, game=None):
         gutter_mm=prompt_float("Gap between items in mm", 0.0),
     )
 
+    deck_groups = []
+
     if include_cards:
-        card_w, card_h, fit_mode = prompt_card_preset(game) if game else (63.5, 88.9, "width")
-        options.card_width_mm = card_w
-        options.card_height_mm = card_h
-        options.card_fit_mode = fit_mode
+        deck_groups = prompt_card_sizes(game) if game else []
+        # Store the first group's dimensions as the options default (used as
+        # fallback and by any code that reads options.card_width_mm directly).
+        if deck_groups:
+            first = deck_groups[0]
+            options.card_width_mm = first.width_mm
+            options.card_height_mm = first.height_mm
+            options.card_fit_mode = first.fit_mode
         options.interleave_for_cutting = prompt_yes_no(
             "Interleave fronts/backs for cut-and-glue (alternates front+back pages per row)",
             default=False,
@@ -309,7 +549,7 @@ def prompt_pdf_options(include_cards, include_boards, game=None):
         if options.tile_large_images:
             options.tile_overlap_mm = prompt_float("Tile overlap in mm (for alignment)", 5.0)
 
-    return options
+    return options, deck_groups
 
 
 def _collect_failed_assets(game):
@@ -387,11 +627,19 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
         print("Nothing selected.")
         return
 
-    pdf_options = prompt_pdf_options(
+    pdf_options, deck_groups = prompt_pdf_options(
         include_cards=targets["cards"] or targets["tokens"],
         include_boards=targets["boards"],
         game=game,
     )
+
+    merge_card_groups = False
+    if targets["cards"] and len(deck_groups) > 1:
+        if not prompt_yes_no(
+            f"Separate card PDFs by size group ({len(deck_groups)} groups detected)",
+            default=False,
+        ):
+            merge_card_groups = True
 
     tts_unit_mm = 0.0
 
@@ -413,7 +661,11 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
     outputs = []
 
     if targets["cards"]:
-        card_outputs, missing = export_cards(game, export_root, pdf_options)
+        card_outputs, missing = export_cards(
+            game, export_root, pdf_options,
+            deck_groups=deck_groups or None,
+            merge_groups=merge_card_groups,
+        )
         outputs.extend(card_outputs)
 
         if missing:

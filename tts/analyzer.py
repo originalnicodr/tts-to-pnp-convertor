@@ -74,11 +74,14 @@ def analyze_object(obj: dict, game: Game) -> None:
 
         deck_cards = extract_deck_cards(obj)
         sheets = extract_deck_sheets(obj["CustomDeck"], deck_cards)
+        transform = obj.get("Transform", {})
 
         deck = Deck(
             name=nickname or "Deck",
             card_count=len(deck_cards),
             sideways=obj.get("SidewaysCard", False),
+            scale_x=transform.get("scaleX"),
+            scale_z=transform.get("scaleZ"),
             sheets=sheets,
             cards=deck_cards,
         )

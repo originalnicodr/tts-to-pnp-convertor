@@ -1,6 +1,6 @@
 import math
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -45,6 +45,76 @@ def detect_card_aspect_ratio(game):
     return None, None
 
 
+def deck_cell_size(deck):
+    """Return the pixel dimensions (w, h) of one card cell for *deck*, or (None, None)."""
+
+    for sheet in deck.sheets:
+
+        if not (sheet.face and sheet.face.local_path and sheet.num_width and sheet.num_height):
+            continue
+
+        try:
+            with Image.open(sheet.face.local_path) as img:
+                return img.width / sheet.num_width, img.height / sheet.num_height
+        except Exception:
+            continue
+
+    return None, None
+
+
+def _deck_cell_ar(deck):
+
+    w, h = deck_cell_size(deck)
+    return w / h if (w and h) else None
+
+
+def group_decks_by_aspect_ratio(decks, tolerance: float = 0.05):
+    """Group *decks* by card-cell pixel aspect ratio within *tolerance*.
+
+    Returns a list of ``(group_ar, [Deck, ...])``.  Decks whose images are
+    not yet available are all collected into a single ``None``-AR group.
+    """
+
+    groups = []       # list of [group_ar, [deck, ...]]
+    unknown_group = None
+
+    for deck in decks:
+
+        ar = _deck_cell_ar(deck)
+
+        if ar is None:
+            if unknown_group is None:
+                unknown_group = [None, []]
+                groups.append(unknown_group)
+            unknown_group[1].append(deck)
+            continue
+
+        matched = False
+
+        for group in groups:
+            g_ar = group[0]
+            if g_ar is not None and abs(ar - g_ar) / g_ar <= tolerance:
+                group[1].append(deck)
+                matched = True
+                break
+
+        if not matched:
+            groups.append([ar, [deck]])
+
+    return [(g[0], g[1]) for g in groups]
+
+
+@dataclass
+class DeckSizeGroup:
+    """Card-size configuration for a group of decks with a similar aspect ratio."""
+
+    label: str
+    deck_ids: frozenset          # frozenset of id(Deck) for decks in this group
+    width_mm: float
+    height_mm: float
+    fit_mode: str = "width"
+
+
 def suggest_card_preset(card_w, card_h):
 
     if not card_w or not card_h:
@@ -73,14 +143,17 @@ class PdfExportOptions:
     card_fit_mode: str = "width"
 
 
-def export_cards(game, output_dir: Path, options: PdfExportOptions):
+def _collect_card_images(decks, cache):
+    """Crop front and back card images for every card in *decks*.
 
-    cards_front = []
-    cards_back = []
-    cache = ImageCache()
+    Returns ``(fronts, backs, missing)``.
+    """
+
+    fronts = []
+    backs = []
     missing = []
 
-    for deck in game.decks:
+    for deck in decks:
 
         sheets = {sheet.deck_key: sheet for sheet in deck.sheets}
 
@@ -106,7 +179,7 @@ def export_cards(game, output_dir: Path, options: PdfExportOptions):
                 missing.append(f"front:{deck.name}:{card.card_id}")
                 continue
 
-            cards_front.append(front_image)
+            fronts.append(front_image)
 
             back_image = load_card_back(cache, deck, sheet, card)
 
@@ -114,28 +187,169 @@ def export_cards(game, output_dir: Path, options: PdfExportOptions):
                 missing.append(f"back:{deck.name}:{card.card_id}")
                 continue
 
-            cards_back.append(back_image)
+            backs.append(back_image)
+
+    return fronts, backs, missing
+
+
+def _render_card_group_pdfs(fronts, backs, output_dir: Path, options: PdfExportOptions, suffix: str = ""):
+    """Write front/back (or interleaved) PDF(s) for one card-size group.
+
+    *suffix* is appended to the base filename, e.g. ``"-poker"`` →
+    ``cards-fronts-poker.pdf``.
+    """
 
     outputs = []
 
-    if not cards_front:
-        return outputs, missing
+    if not fronts:
+        return outputs
 
     if options.interleave_for_cutting:
-        interleaved_path = output_dir / "cards-interleaved.pdf"
-        render_interleaved_card_pdf(cards_front, cards_back, interleaved_path, options)
-        outputs.append(interleaved_path)
+        path = output_dir / f"cards-interleaved{suffix}.pdf"
+        render_interleaved_card_pdf(fronts, backs, path, options)
+        outputs.append(path)
     else:
-        fronts_path = output_dir / "cards-fronts.pdf"
-        render_card_pdf(cards_front, fronts_path, options, mirror_rows=False)
+        fronts_path = output_dir / f"cards-fronts{suffix}.pdf"
+        render_card_pdf(fronts, fronts_path, options, mirror_rows=False)
         outputs.append(fronts_path)
 
-        if cards_back:
-            backs_path = output_dir / "cards-backs.pdf"
-            render_card_pdf(cards_back, backs_path, options, mirror_rows=options.mirror_backs)
+        if backs:
+            backs_path = output_dir / f"cards-backs{suffix}.pdf"
+            render_card_pdf(backs, backs_path, options, mirror_rows=options.mirror_backs)
             outputs.append(backs_path)
 
-    return outputs, missing
+    return outputs
+
+
+def _build_card_group_pages(fronts, backs, options: PdfExportOptions):
+    """Build rendered page images for one card-size group without saving to disk.
+
+    Returns ``(front_pages, back_pages)``.  In interleaved mode all pages are
+    returned in ``front_pages`` (already alternated front+back) and
+    ``back_pages`` is empty.
+    """
+
+    if not fronts:
+        return [], []
+
+    if options.interleave_for_cutting:
+        page_width_px, page_height_px = page_size_px(options)
+        margin_px = mm_to_px(options.margin_mm, options.dpi)
+        gutter_px = mm_to_px(options.gutter_mm, options.dpi)
+        card_width_px = mm_to_px(options.card_width_mm, options.dpi)
+        card_height_px = mm_to_px(options.card_height_mm, options.dpi)
+        available_width = page_width_px - margin_px * 2
+        available_height = page_height_px - margin_px * 2
+        columns = max(1, (available_width + gutter_px) // (card_width_px + gutter_px))
+        rows = max(1, (available_height + gutter_px) // (card_height_px + gutter_px))
+        per_page = columns * rows
+
+        all_pages = []
+        for start in range(0, len(fronts), per_page):
+            front_chunk = fronts[start : start + per_page]
+            back_chunk  = backs[start  : start + per_page]
+            all_pages.append(
+                render_card_page(front_chunk, page_width_px, page_height_px, margin_px, gutter_px,
+                                 card_width_px, card_height_px, columns, rows,
+                                 mirror=False, fit_mode=options.card_fit_mode)
+            )
+            all_pages.append(
+                render_card_page(back_chunk, page_width_px, page_height_px, margin_px, gutter_px,
+                                 card_width_px, card_height_px, columns, rows,
+                                 mirror=options.mirror_backs, fit_mode=options.card_fit_mode)
+            )
+        return all_pages, []
+
+    front_pages = build_card_pages(fronts, options, mirror_rows=False)
+    back_pages  = build_card_pages(backs,  options, mirror_rows=options.mirror_backs)
+    return front_pages, back_pages
+
+
+def export_cards(game, output_dir: Path, options: PdfExportOptions, deck_groups=None, merge_groups: bool = False):
+    """Export card PDFs.
+
+    When *deck_groups* is ``None`` or empty, all decks are rendered using the
+    global card dimensions stored in *options*.  When *deck_groups* is a list
+    of :class:`DeckSizeGroup` objects each group is rendered using its own
+    card dimensions.
+
+    When *merge_groups* is ``True`` all groups are combined into a single set
+    of output PDFs (each card still printed at its own group size).  When
+    ``False`` (default) each group produces its own file with a size suffix.
+    """
+
+    cache = ImageCache()
+
+    if not deck_groups:
+        fronts, backs, missing = _collect_card_images(game.decks, cache)
+        outputs = _render_card_group_pdfs(fronts, backs, output_dir, options)
+        return outputs, missing
+
+    outputs = []
+    all_missing = []
+
+    if merge_groups:
+        all_front_pages = []
+        all_back_pages  = []
+
+        for group in deck_groups:
+
+            group_decks = [d for d in game.decks if id(d) in group.deck_ids]
+            fronts, backs, missing = _collect_card_images(group_decks, cache)
+            all_missing.extend(missing)
+
+            if not fronts:
+                continue
+
+            group_options = replace(
+                options,
+                card_width_mm=group.width_mm,
+                card_height_mm=group.height_mm,
+                card_fit_mode=group.fit_mode,
+            )
+
+            fp, bp = _build_card_group_pages(fronts, backs, group_options)
+            all_front_pages.extend(fp)
+            all_back_pages.extend(bp)
+
+        if all_front_pages:
+            if options.interleave_for_cutting:
+                path = output_dir / "cards-interleaved.pdf"
+                save_pdf(all_front_pages, path, options.dpi)
+                outputs.append(path)
+            else:
+                fronts_path = output_dir / "cards-fronts.pdf"
+                save_pdf(all_front_pages, fronts_path, options.dpi)
+                outputs.append(fronts_path)
+                if all_back_pages:
+                    backs_path = output_dir / "cards-backs.pdf"
+                    save_pdf(all_back_pages, backs_path, options.dpi)
+                    outputs.append(backs_path)
+
+        return outputs, all_missing
+
+    use_suffix = len(deck_groups) > 1
+
+    for group in deck_groups:
+
+        group_decks = [d for d in game.decks if id(d) in group.deck_ids]
+        fronts, backs, missing = _collect_card_images(group_decks, cache)
+        all_missing.extend(missing)
+
+        if not fronts:
+            continue
+
+        group_options = replace(
+            options,
+            card_width_mm=group.width_mm,
+            card_height_mm=group.height_mm,
+            card_fit_mode=group.fit_mode,
+        )
+
+        suffix = f"-{slugify(group.label)}" if use_suffix else ""
+        outputs.extend(_render_card_group_pdfs(fronts, backs, output_dir, group_options, suffix=suffix))
+
+    return outputs, all_missing
 
 
 def export_standalone_images(items, output_path: Path, options: PdfExportOptions):
