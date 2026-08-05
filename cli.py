@@ -541,7 +541,7 @@ def prompt_pdf_options(include_cards, include_boards, game=None):
             default=False,
         )
         if not options.interleave_for_cutting:
-            options.mirror_backs = prompt_yes_no("Mirror back pages for duplex printing", default=True)
+            options.mirror_backs = True
 
     if include_boards:
         options.tile_large_images = prompt_yes_no(
