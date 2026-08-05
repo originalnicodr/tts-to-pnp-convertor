@@ -874,16 +874,35 @@ def dump_images(game, output_dir: Path) -> int:
                     pass
 
     # --- Boards --------------------------------------------------------------
+    board_counts = Counter(
+        (board.image.url if board.image else None) for board in game.boards
+    )
+    seen_board_urls: set = set()
     for board in game.boards:
+        url = board.image.url if board.image else None
+        if url in seen_board_urls:
+            continue
+        seen_board_urls.add(url)
         if board.image and board.image.local_path:
             dest_dir = output_dir / "boards"
             dest_dir.mkdir(parents=True, exist_ok=True)
             src = Path(board.image.local_path)
-            shutil.copy2(src, dest_dir / (slugify(board.name) + "_x1" + src.suffix))
+            copies = board_counts[url]
+            shutil.copy2(src, dest_dir / (slugify(board.name) + f"_x{copies}" + src.suffix))
             count += 1
 
     # --- Tiles ---------------------------------------------------------------
+    tile_counts = Counter(
+        ((tile.image.url if tile.image else None), (tile.back.url if tile.back else None))
+        for tile in game.tiles
+    )
+    seen_tile_keys: set = set()
     for tile in game.tiles:
+        key = ((tile.image.url if tile.image else None), (tile.back.url if tile.back else None))
+        if key in seen_tile_keys:
+            continue
+        seen_tile_keys.add(key)
+        copies = tile_counts[key]
         dest_dir = output_dir / "tiles"
         dest_dir.mkdir(parents=True, exist_ok=True)
         for asset, face_suffix in ((tile.image, ""), (tile.back, "_back")):
@@ -891,17 +910,26 @@ def dump_images(game, output_dir: Path) -> int:
                 src = Path(asset.local_path)
                 shutil.copy2(
                     src,
-                    dest_dir / (slugify(tile.name) + face_suffix + "_x1" + src.suffix),
+                    dest_dir / (slugify(tile.name) + face_suffix + f"_x{copies}" + src.suffix),
                 )
                 count += 1
 
     # --- Tokens --------------------------------------------------------------
+    token_counts = Counter(
+        (token.image.url if token.image else None) for token in game.tokens
+    )
+    seen_token_urls: set = set()
     for token in game.tokens:
+        url = token.image.url if token.image else None
+        if url in seen_token_urls:
+            continue
+        seen_token_urls.add(url)
         if token.image and token.image.local_path:
             dest_dir = output_dir / "tokens"
             dest_dir.mkdir(parents=True, exist_ok=True)
             src = Path(token.image.local_path)
-            shutil.copy2(src, dest_dir / (slugify(token.name) + "_x1" + src.suffix))
+            copies = token_counts[url]
+            shutil.copy2(src, dest_dir / (slugify(token.name) + f"_x{copies}" + src.suffix))
             count += 1
 
     # --- Model textures ------------------------------------------------------
