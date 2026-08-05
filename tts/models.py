@@ -90,6 +90,8 @@ class Token:
     name: str
 
     image: Asset | None = None
+    scale_x: float | None = None
+    scale_z: float | None = None
 
 
 @dataclass

@@ -135,6 +135,9 @@ def analyze_object(obj: dict, game: Game) -> None:
         token.image = Asset(
             obj["CustomToken"].get("ImageURL")
         )
+        transform = obj.get("Transform", {})
+        token.scale_x = transform.get("scaleX")
+        token.scale_z = transform.get("scaleZ")
 
         game.tokens.append(token)
 

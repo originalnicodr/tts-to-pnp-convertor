@@ -13,6 +13,7 @@ from tts.exporter import export_manuals
 from tts.exporter import export_model_textures_pdf
 from tts.exporter import export_models_to_stl
 from tts.exporter import export_packed_images
+from tts.exporter import export_packed_tile_pairs
 from tts.exporter import export_standalone_images
 from tts.exporter import dump_images
 from tts.exporter import group_decks_by_aspect_ratio
@@ -351,7 +352,7 @@ def prompt_card_groups(game):
             fit_mode=fit_mode,
         ))
 
-    return result
+    return result, None
 
 
 def prompt_card_sizes(game):
@@ -472,7 +473,7 @@ def prompt_card_sizes(game):
             fit_mode=fm,
         ))
 
-    return result
+    return result, mm_per_scale_w
 
 
 def prompt_export_targets(game):
@@ -524,9 +525,10 @@ def prompt_pdf_options(include_cards, include_boards, game=None):
     )
 
     deck_groups = []
+    mm_per_scale_w = None
 
     if include_cards:
-        deck_groups = prompt_card_sizes(game) if game else []
+        deck_groups, mm_per_scale_w = prompt_card_sizes(game) if game else ([], None)
         # Store the first group's dimensions as the options default (used as
         # fallback and by any code that reads options.card_width_mm directly).
         if deck_groups:
@@ -549,7 +551,7 @@ def prompt_pdf_options(include_cards, include_boards, game=None):
         if options.tile_large_images:
             options.tile_overlap_mm = prompt_float("Tile overlap in mm (for alignment)", 5.0)
 
-    return options, deck_groups
+    return options, deck_groups, mm_per_scale_w
 
 
 def _collect_failed_assets(game):
@@ -627,7 +629,7 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
         print("Nothing selected.")
         return
 
-    pdf_options, deck_groups = prompt_pdf_options(
+    pdf_options, deck_groups, mm_per_scale_w = prompt_pdf_options(
         include_cards=targets["cards"] or targets["tokens"],
         include_boards=targets["boards"],
         game=game,
@@ -641,13 +643,31 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
         ):
             merge_card_groups = True
 
-    tts_unit_mm = 0.0
+    # Reuse the scale factor derived from card calibration; only prompt if that
+    # is unavailable and there are items with TTS scale data to size.
+    tts_mm_per_unit = mm_per_scale_w
+    if tts_mm_per_unit is None and (
+        (targets["boards"] and any(t.scale_x for t in game.tiles)) or
+        (targets["tokens"] and any(t.scale_x for t in game.tokens))
+    ):
+        raw = prompt_float("TTS units to mm (25.4 = 1 unit per inch, 0 to skip)", 25.4)
+        tts_mm_per_unit = raw if raw else None
 
-    if targets["boards"] and game.tiles:
-        tts_unit_mm = prompt_float(
-            "TTS units to mm (25.4 = 1 unit is 1 inch, 0 to skip physical sizing)",
-            25.4,
+    tile_token_fit_mode = "width"
+    if tts_mm_per_unit and (
+        (targets["tokens"] and any(t.scale_x for t in game.tokens)) or
+        (targets["boards"] and any(t.scale_x for t in game.tiles))
+    ):
+        fit_idx = prompt_choice(
+            "Fit scaled tiles/tokens to physical size",
+            [
+                "Lock width — height follows image AR  [default]",
+                "Lock height — width follows image AR",
+                "Stretch — fill exact JSON dimensions (may distort images)",
+            ],
+            default_index=2,
         )
+        tile_token_fit_mode = ("width", "height", "stretch")[fit_idx]
 
     model_scale = 1.0
 
@@ -672,11 +692,16 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
             print(f"Skipped card faces/backs: {len(missing)}")
 
     if targets["tokens"]:
-        token_items = [(token.name, token.image) for token in game.tokens]
-        token_outputs, missing = export_standalone_images(
-            token_items,
-            export_root / "tokens.pdf",
-            pdf_options,
+        token_items = [
+            (token.name, token.image,
+             (token.scale_x * tts_mm_per_unit) if (token.scale_x and tts_mm_per_unit) else None,
+             (token.scale_z * tts_mm_per_unit) if (token.scale_z and tts_mm_per_unit) else None)
+            for token in game.tokens
+        ]
+        default_token_max = prompt_float("Max token size in mm (fallback for unsized tokens)", 50.0)
+        token_outputs, missing = export_packed_images(
+            token_items, export_root / "tokens.pdf", pdf_options, default_token_max,
+            fit_mode=tile_token_fit_mode
         )
         outputs.extend(token_outputs)
 
@@ -698,20 +723,18 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
                 print(f"Skipped boards: {len(missing)}")
 
         # Tiles: packed with physical sizing when available
-        tile_items = []
+        tile_pair_items = []
 
         for tile in game.tiles:
-            w_mm = (tile.scale_x * tts_unit_mm) if (tile.scale_x and tts_unit_mm) else None
-            h_mm = (tile.scale_z * tts_unit_mm) if (tile.scale_z and tts_unit_mm) else None
-            tile_items.append((tile.name, tile.image, w_mm, h_mm))
+            w_mm = (tile.scale_x * tts_mm_per_unit) if (tile.scale_x and tts_mm_per_unit) else None
+            h_mm = (tile.scale_z * tts_mm_per_unit) if (tile.scale_z and tts_mm_per_unit) else None
+            tile_pair_items.append((tile.name, tile.image, tile.back, w_mm, h_mm))
 
-            if tile.back is not None:
-                tile_items.append((f"{tile.name} (back)", tile.back, w_mm, h_mm))
-
-        if tile_items:
+        if tile_pair_items:
             default_max = prompt_float("Max tile size in mm (for packing)", 100.0)
-            tile_outputs, missing = export_packed_images(
-                tile_items, export_root / "tiles.pdf", pdf_options, default_max
+            tile_outputs, missing = export_packed_tile_pairs(
+                tile_pair_items, export_root, pdf_options, default_max,
+                fit_mode=tile_token_fit_mode
             )
             outputs.extend(tile_outputs)
 

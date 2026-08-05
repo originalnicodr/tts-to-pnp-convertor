@@ -411,13 +411,11 @@ def export_manuals(game, output_dir: Path):
     return outputs, missing
 
 
-def export_packed_images(items, output_path: Path, options, default_item_max_mm: float = 100.0):
+def export_packed_images(items, output_path: Path, options, default_item_max_mm: float = 100.0, fit_mode: str = "width"):
 
     page_w, page_h = page_size_px(options)
     margin = mm_to_px(options.margin_mm, options.dpi)
     gutter = mm_to_px(options.gutter_mm, options.dpi)
-    avail_w = page_w - 2 * margin
-    avail_h = page_h - 2 * margin
     default_max_px = mm_to_px(default_item_max_mm, options.dpi)
 
     cache = ImageCache()
@@ -444,11 +442,19 @@ def export_packed_images(items, output_path: Path, options, default_item_max_mm:
         if w_mm is not None and h_mm is not None:
             target_w = max(1, mm_to_px(w_mm, options.dpi))
             target_h = max(1, mm_to_px(h_mm, options.dpi))
+            img_ar = img.width / img.height
+            if fit_mode == "height":
+                new_w = max(1, round(target_h * img_ar))
+                scaled = img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+            elif fit_mode == "stretch":
+                scaled = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            else:  # "width"
+                new_h = max(1, round(target_w / img_ar))
+                scaled = img.resize((target_w, new_h), Image.Resampling.LANCZOS)
         else:
-            target_w = default_max_px
-            target_h = default_max_px
-
-        scaled = ImageOps.contain(img, (target_w, target_h), Image.Resampling.LANCZOS)
+            scaled = ImageOps.contain(
+                img, (default_max_px, default_max_px), Image.Resampling.LANCZOS
+            )
         prepared.append(scaled)
 
     pages = []
@@ -457,11 +463,11 @@ def export_packed_images(items, output_path: Path, options, default_item_max_mm:
         reverse=True,
     )
 
-    for placements in pack_images(prepared, avail_w, avail_h, margin, gutter):
+    for placements in pack_images(prepared, page_w, page_h, margin, gutter):
 
         page = Image.new("RGB", (page_w, page_h), "white")
 
-        for img, x, y, rotated in placements:
+        for _rid, img, x, y, rotated in placements:
 
             if rotated:
                 img = img.rotate(90, expand=True)
@@ -474,6 +480,142 @@ def export_packed_images(items, output_path: Path, options, default_item_max_mm:
         save_pdf(pages, output_path, options.dpi)
 
     return ([output_path] if pages else []), missing
+
+
+def export_packed_tile_pairs(items, output_dir: Path, options: PdfExportOptions,
+                             default_item_max_mm: float = 100.0, fit_mode: str = "width"):
+    """Pack tile fronts with rectpack and generate aligned back pages at the same positions.
+
+    items: (name, front_asset, back_asset_or_None, w_mm, h_mm)
+    """
+
+    page_w, page_h = page_size_px(options)
+    margin = mm_to_px(options.margin_mm, options.dpi)
+    gutter = mm_to_px(options.gutter_mm, options.dpi)
+    default_max_px = mm_to_px(default_item_max_mm, options.dpi)
+
+    cache = ImageCache()
+    missing = []
+    fronts = []
+    backs = []
+
+    for item in items:
+
+        name       = item[0]
+        front_asset = item[1]
+        back_asset  = item[2] if len(item) > 2 else None
+        w_mm        = item[3] if len(item) > 3 else None
+        h_mm        = item[4] if len(item) > 4 else None
+
+        if front_asset is None or front_asset.local_path is None:
+            missing.append(name)
+            continue
+
+        try:
+            front_img = cache.load(front_asset.local_path).convert("RGB")
+        except Exception:
+            missing.append(name)
+            continue
+
+        if w_mm is not None and h_mm is not None:
+            target_w = max(1, mm_to_px(w_mm, options.dpi))
+            target_h = max(1, mm_to_px(h_mm, options.dpi))
+            img_ar = front_img.width / front_img.height
+            if fit_mode == "height":
+                new_w = max(1, round(target_h * img_ar))
+                scaled_front = front_img.resize((new_w, target_h), Image.Resampling.LANCZOS)
+            elif fit_mode == "stretch":
+                scaled_front = front_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            else:  # "width"
+                new_h = max(1, round(target_w / img_ar))
+                scaled_front = front_img.resize((target_w, new_h), Image.Resampling.LANCZOS)
+        else:
+            scaled_front = ImageOps.contain(
+                front_img, (default_max_px, default_max_px), Image.Resampling.LANCZOS
+            )
+
+        fronts.append(scaled_front)
+
+        if back_asset is not None and back_asset.local_path is not None:
+            try:
+                back_img = cache.load(back_asset.local_path).convert("RGB")
+                backs.append(back_img.resize(scaled_front.size, Image.Resampling.LANCZOS))
+            except Exception:
+                missing.append(f"{name} (back)")
+                backs.append(None)
+        else:
+            backs.append(None)
+
+    if not fronts:
+        return [], missing
+
+    # Sort by area largest-first, keeping fronts and backs in sync.
+    order  = sorted(range(len(fronts)),
+                    key=lambda i: fronts[i].width * fronts[i].height,
+                    reverse=True)
+    fronts = [fronts[i] for i in order]
+    backs  = [backs[i]  for i in order]
+
+    any_backs = any(b is not None for b in backs)
+
+    front_page_placements = pack_images(fronts, page_w, page_h, margin, gutter)
+
+    outputs     = []
+    front_pages = []
+    back_pages  = []
+
+    for placements in front_page_placements:
+
+        front_page = Image.new("RGB", (page_w, page_h), "white")
+        back_page  = Image.new("RGB", (page_w, page_h), "white")
+        has_backs  = False
+
+        for rid, img, x, y, rotated in placements:
+
+            if rotated:
+                img = img.rotate(90, expand=True)
+            front_page.paste(img, (x, y))
+
+            back_img = backs[rid]
+            if back_img is None:
+                continue
+
+            has_backs = True
+            if rotated:
+                back_img = back_img.rotate(90, expand=True)
+
+            if options.mirror_backs:
+                # Mirror x-axis so the page aligns when flipped for duplex printing.
+                bx = page_w - x - back_img.width
+                back_page.paste(back_img, (bx, y))
+            else:
+                back_page.paste(back_img, (x, y))
+
+        if options.interleave_for_cutting:
+            front_pages.append(front_page)
+            if any_backs:
+                front_pages.append(back_page)
+        else:
+            front_pages.append(front_page)
+            if has_backs:
+                back_pages.append(back_page)
+
+    if options.interleave_for_cutting:
+        path = output_dir / "tiles-interleaved.pdf"
+        save_pdf(front_pages, path, options.dpi)
+        outputs.append(path)
+    else:
+        if front_pages:
+            fronts_path = output_dir / "tiles-fronts.pdf"
+            save_pdf(front_pages, fronts_path, options.dpi)
+            outputs.append(fronts_path)
+        if back_pages:
+            backs_path = output_dir / "tiles-backs.pdf"
+            save_pdf(back_pages, backs_path, options.dpi)
+            outputs.append(backs_path)
+
+    return outputs, missing
+
 
 def pack_images(prepared, page_w, page_h, margin, gutter):
 
@@ -517,6 +659,7 @@ def pack_images(prepared, page_w, page_h, margin, gutter):
 
         pages.setdefault(bin_index, []).append(
             (
+                rid,
                 img,
                 margin + x,
                 margin + y,
