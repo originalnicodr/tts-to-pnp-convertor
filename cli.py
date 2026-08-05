@@ -672,7 +672,8 @@ def export_game(game, install, output_dir: Path, dump_images_flag: bool = False)
     model_scale = 1.0
 
     if convert_models:
-        model_scale = prompt_float("OBJ to STL scale factor", 1.0)
+        default_scale = round(tts_mm_per_unit, 4) if tts_mm_per_unit else 1.0
+        model_scale = prompt_float("OBJ to STL scale factor (mm per TTS unit)", default_scale)
 
     default_output = output_dir / slugify(game.name)
     export_root = Path(prompt_text("Export directory", str(default_output)))
